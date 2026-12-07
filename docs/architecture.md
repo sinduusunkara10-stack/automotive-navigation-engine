@@ -4786,3 +4786,145 @@ scroller deterministically and measures what happened:
   is identical; it is `NO_OBSERVABLE_CHANGE` only when nothing moved and nothing structural changed.
 - Diagnostics are `actionResult.scrollDiagnostics` (additive within 1.53.0). `fill_form` and Playwright's
   own auto-scroll are untouched.
+
+## 32. Modal deployment (on-demand execution alternative to the always-on Render deployment)
+
+Infrastructure-only addition, motivated by unexpected Render hosting charges: the existing
+`src/api` Node HTTP server (`main.ts`/`server.ts`/`runner.ts`) stays exactly as it is and
+remains fully supported for local development or any other always-on deployment. Alongside
+it, `deploy/modal/modal_app.py` deploys the same engine on [Modal](https://modal.com), where
+compute is consumed only while a task is actually running and scales back to zero the moment
+it finishes -- no continuously running container, unlike the previous Render web service.
+
+### What changed, and what deliberately didn't
+
+- **No navigation/reasoning/capture/verification/reporting change.** `src/core`,
+  `src/actions`, `src/observation`, `src/reasoning`, `src/safety`, and `src/capture-modules`
+  are untouched. The only new engine-adjacent file is `src/cli/runSingleTask.ts`: a thin
+  one-shot CLI wrapper that reads one `TaskRequest` from stdin, calls the same `runTask()`
+  (`src/core/engine.ts`) the Node HTTP server already calls, and writes the resulting
+  `TaskResponse` to stdout as one JSON line. `src/api/runner.ts` was deliberately left
+  unmodified rather than refactored to share code with the new CLI (it is covered by a large,
+  fixture-pinned test suite -- `tests/unit/runnerLaunchArgs.test.ts`,
+  `tests/integration/runnerCleanup.test.ts`, `tests/integration/containerMemoryCircuitBreakerRunner.test.ts`,
+  etc.) -- the small (~15-line) duplication of browser-launch/reasoning-provider setup
+  between the two was judged a better trade than risking that suite for an infra-only
+  change. See `tests/integration/runSingleTaskCli.test.ts` for an end-to-end test that spawns
+  the real CLI subprocess against a local fixture, the same way Modal invokes it.
+- **The Docker image is reused, not reinvented.** `modal_app.py` builds its container image
+  via `modal.Image.from_dockerfile("Dockerfile")` against this repository's own existing
+  `Dockerfile` -- the same Playwright/Chromium runtime, compiled `dist/`, and non-root
+  `pwuser` that CI already builds and the Node deployment already uses.
+- **Task submission/status/result contract is unchanged.** The Modal deployment's FastAPI
+  web app (`modal_app.py`'s `fastapi_app`) implements `GET /v1/health`, `POST /v1/tasks`, and
+  `GET /v1/tasks/:runId` with the same request/response shapes, status codes, and bearer-token
+  auth as `src/api/server.ts` -- n8n's existing workflow needs only a base-URL change (see
+  "Required n8n changes" below), not a schema or field change.
+- **Render Valkey is replaced by `modal.Dict`, not by another always-on database.**
+  `src/api/redisTaskStore.ts` (the thing actually being replaced) only ever does a per-run
+  `GET`/`SET ... EX <ttl>` -- no Redis-specific data structure. A Modal `Dict`
+  (`modal.Dict.from_name(...)`, a plain, persistent, cross-container key/value store native
+  to Modal) represents that directly. This is the "smallest practical" substitution the
+  migration asked for, not a reach for a general-purpose Redis replacement.
+- **The opt-in Persistent Cross-Run Journey Memory feature (`src/core/journeyMemory/*`,
+  `docs/journey-memory.md`, off by default via `JOURNEY_MEMORY_ENABLED`) is deliberately NOT
+  migrated here.** Unlike the task store, it uses real Redis set semantics
+  (`SADD`/`SREM`/`SMEMBERS`/`EXPIRE` for its per-domain/per-market/global indices -- see
+  `src/core/journeyMemory/store.ts`) that a Modal `Dict` cannot represent atomically or
+  efficiently. Flagging this rather than silently porting it (which would risk subtle
+  correctness bugs in the indices) or silently reintroducing an always-on database: if
+  Journey Memory is wanted on the Modal deployment, it still needs `JOURNEY_MEMORY_ENABLED=true`
+  plus a reachable `REDIS_URL` -- which means *some* Redis-compatible endpoint still has to
+  exist (e.g. a managed, pay-per-request Redis service), a new piece of recurring paid
+  infrastructure this migration does not add on its own and that needs separate, explicit
+  approval before anyone provisions it. Journey Memory stays off by default on Modal exactly
+  as it already is on Render.
+
+### Execution model
+
+- `run_navigation_task` (a `@app.function`) runs one task per invocation, in its own
+  on-demand container, by shelling out to `node dist/src/cli/runSingleTask.js` with the task
+  JSON on stdin -- `MODAL_TASK_TIMEOUT_SECONDS` (default 600), `MODAL_TASK_CPU` (default 2),
+  and `MODAL_TASK_MEMORY_MB` (default 2048) bound its resources; `MAX_CONCURRENT_TASKS`
+  (default 1, same default and same env var name as `src/config/concurrencyConfig.ts`) caps
+  how many containers can run this function at once via `max_containers`.
+- `POST /v1/tasks` validates the request against `schemas/task-request.schema.json` (via
+  `jsonschema`, mirroring `src/api/validation.ts`'s `ajv` validation so an invalid request
+  still gets an immediate `400`, not a `202` that only fails once polled), checks an
+  in-`Dict` in-flight counter against `MAX_CONCURRENT_TASKS` (returning `503` at capacity,
+  matching `src/api/concurrencyLimiter.ts`'s reject-not-queue behavior), then calls
+  `run_navigation_task.spawn(task)` and returns `202` immediately with `{taskId, runId,
+  status: "accepted"}` -- the function call itself runs asynchronously in the background,
+  exactly as `executeTaskAsync` does today, just in a separate container rather than a
+  `void` promise in the same process.
+- `GET /v1/tasks/:runId` looks up the run record in the `Dict` and, if not already terminal,
+  non-blockingly polls the underlying `modal.FunctionCall` (`timeout=0`) -- never a
+  long-running HTTP request, satisfying the "no long-running HTTP requests, use async +
+  polling" requirement. A call still in flight reports `"running"`; one that has gone quiet
+  past `RUN_STALE_THRESHOLD_MS` reports `"stale"`, mirroring `src/api/staleDetection.ts`;
+  one whose underlying container crashed, was OOM-killed, or hit `MODAL_TASK_TIMEOUT_SECONDS`
+  reports `"failed"` with the caught exception's message.
+
+### Cost control (Phase 4)
+
+Per Modal's published pricing (<https://modal.com/pricing>, checked 2026-12; verify current
+rates before relying on this): CPU is billed at roughly $0.0000131 per physical core-second,
+memory at roughly $0.00000222 per GiB-second, billed per second with a 0.125-core/128MiB
+minimum, and the Starter plan (used here) has no monthly platform fee plus $30/month in
+free credits. At the defaults above (2 cores, 2048MB, a journey typically completing in
+well under a minute per the local fixture runs) **a single task is estimated at roughly
+$0.0015–$0.01**, dominated by however many seconds the browser run actually takes --
+multi-minute runs (e.g. a slow dealer-lookup flow) scale linearly with duration, not a flat
+per-request charge. The idle-container cost is $0: both `run_navigation_task` and
+`fastapi_app` scale to zero when nothing is in flight, which is the entire point of this
+migration.
+
+Hard cost ceilings in place:
+
+- `max_containers` on `run_navigation_task` bounds total concurrent spend regardless of how
+  many requests arrive at once.
+- `timeout=MODAL_TASK_TIMEOUT_SECONDS` bounds the worst case per-task charge.
+- A **workspace spend limit**, set once at <https://modal.com/settings/usage> (available on
+  every plan, including Starter -- distinct from the Team/Enterprise-only "Environment
+  budget" feature), is a hard monthly cap: Modal stops new workloads that would exceed it.
+  **Set this before the first real deploy** -- see `deploy/modal/README.md`'s setup steps.
+- No other recurring paid infrastructure is introduced by this migration. The one item that
+  *would* be recurring paid infrastructure -- a managed Redis endpoint for the opt-in Journey
+  Memory feature -- is explicitly not provisioned here (see above); it needs its own
+  explicit approval if ever wanted.
+
+### Required n8n changes (not applied automatically -- see below)
+
+Only the base URL n8n's existing "Build Navigation Engine Task" node calls needs to change,
+from the Render service's URL to the Modal-deployed `fastapi_app`'s URL (printed by
+`modal deploy`, of the form `https://<workspace>--navigation-engine-fastapi-app.modal.run`).
+Request/response bodies, the bearer-token header, task IDs, and polling behavior are all
+unchanged. This migration does **not** modify the live n8n workflow -- that is a separate,
+explicit step for the workflow's owner once the Modal deployment is validated.
+
+### Known risks / open items (flagged, not resolved here)
+
+- **Concurrency accounting across containers is best-effort, not atomic.** The in-flight
+  counter lives in a `Dict` read-then-write with no cross-container lock, unlike
+  `src/api/concurrencyLimiter.ts`'s single-process, no-await-between-check-and-increment
+  guarantee. Acceptable risk at the conservative default (`MAX_CONCURRENT_TASKS=1`); a
+  stricter guarantee (e.g. a Modal `Queue` used as a semaphore) is a follow-up, not part of
+  this migration.
+- **Cold starts.** Both the web endpoint and the task function can incur a cold-start delay
+  (container image pull/start) after an idle period, which the previous always-on Render
+  service never had. Not measured yet against this specific image's size.
+- **`modal.Dict` has no native per-key TTL.** Unlike Redis's `SET ... EX`, stale run records
+  are not automatically reclaimed; `TASK_RECORD_TTL_SECONDS` is read but not yet enforced by
+  a reaper in `modal_app.py`. Low risk at low task volume, but worth a follow-up before high
+  volume (either a scheduled Modal function that sweeps expired records, or accepting
+  `Dict`'s own size limits as the practical ceiling).
+- **Journey Memory on Modal** needs its own decision (separate Redis-compatible endpoint, or
+  stays permanently off) -- see above. Not resolved by this migration.
+- **Not validated against a real Modal deployment.** Per the migration's own instructions, no
+  paid Modal call (a real `modal deploy` or `modal serve`) has been made; `deploy/modal/modal_app.py`
+  has been reviewed and syntax-checked locally but not run on Modal's infrastructure. The
+  Node-side CLI it shells out to (`src/cli/runSingleTask.ts`) **has** been validated
+  end-to-end locally (see `tests/integration/runSingleTaskCli.test.ts`), including against
+  the real local Chromium build this sandbox uses -- only the Modal-specific orchestration
+  around it (the `Dict`, the `FunctionCall` polling, the FastAPI routes) is unverified against
+  the real platform.

@@ -587,8 +587,18 @@ curl -X POST http://127.0.0.1:3000/v1/tasks \
 ```
 
 There is no `docker-compose.yml` — a single `docker run` plus the local fixture server used by
-`npm test` is sufficient to validate the image, and this repo intentionally adds no
-cloud-vendor-specific deployment files (see `docs/v1-scope.md`).
+`npm test` is sufficient to validate the image.
+
+## Modal deployment (on-demand, scale-to-zero alternative)
+
+`deploy/modal/modal_app.py` deploys the same engine on [Modal](https://modal.com) for
+on-demand execution — compute is consumed only while a task is actually running, with no
+continuously running container, as an alternative to the always-on deployment above (e.g.
+Render). It reuses this repository's own `Dockerfile` as its container image and preserves
+the same `POST /v1/tasks` / `GET /v1/tasks/:runId` contract. See `deploy/modal/README.md`
+for setup/deploy steps and `docs/architecture.md` §32 "Modal deployment" for the full design,
+cost model, and known risks (most notably: the opt-in Persistent Cross-Run Journey Memory
+feature's Redis dependency is **not** migrated by this and stays off by default).
 
 ## Example task JSONs
 

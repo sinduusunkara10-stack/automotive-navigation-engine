@@ -1,0 +1,4 @@
+# Only for running `modal deploy` / `modal serve` locally against this app -- the
+# deployed containers get fastapi/jsonschema baked into the Modal image itself (see
+# modal_app.py's `image = modal.Image.from_dockerfile(...).pip_install(...)`).
+modal>=0.70
